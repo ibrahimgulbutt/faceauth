@@ -6,6 +6,7 @@ mod camera;
 mod config;
 mod detection;
 mod enroll;
+mod flatness;
 mod irsetup;
 mod liveness;
 mod polkit;
