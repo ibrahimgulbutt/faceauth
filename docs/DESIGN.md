@@ -284,3 +284,36 @@ offers to enroll again.
 * `uninstall.sh` reverts exactly those edits, and also removes stray
   `pam_faceauth.so` lines. It removes all installed files and asks before
   deleting face data and config (`--purge` deletes without asking).
+
+## Flow: keyring unlock after a face login (optional, gdm-password)
+
+A face login gives GNOME no password, so the login keyring stays locked and
+asks for it after boot. With a TPM, `pam_faceauth` can do what Windows Hello
+does (pam_faceauth/src/keyring.rs):
+
+* **seal**: after a password login, the accepted password is sealed with
+  `systemd-creds --with-key=tpm2 --tpm2-pcrs=7+8+9` into
+  `/var/lib/faceauth-keyring/<user>.cred` (root only, not readable by the
+  daemon). Only for users with face unlock set up.
+* **unseal**: after a face match, the password is unsealed and set as
+  PAM_AUTHTOK, and `pam_gnome_keyring` unlocks the keyring with it.
+
+After a kernel, GRUB or Secure Boot change, a password change, or on a USB
+boot, the TPM refuses: the keyring asks once as before, and the next password
+login seals again. Failures never change whether the login succeeds.
+
+`/etc/pam.d/gdm-password` auth section (not set up by the installer yet):
+
+```
+auth [success=1 default=ignore] pam_faceauth.so keyring
+auth [success=2 default=2] pam_permit.so
+auth optional pam_gnome_keyring.so
+auth sufficient pam_permit.so
+@include common-auth
+auth optional pam_faceauth.so seal
+auth optional pam_gnome_keyring.so
+```
+
+Do not use `default=N` on the face line: a jump counts as `ok`, so a failed
+face check would be recorded as a failure and the correct password would be
+refused too.

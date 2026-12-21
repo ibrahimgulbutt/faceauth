@@ -2,6 +2,10 @@
 //!
 //! Usage (before the password module): `auth sufficient pam_faceauth.so [quiet]`
 //!
+//! Keyring unlock after a face login (gdm-password): `keyring` on the face
+//! line and a second `pam_faceauth.so seal` line after the password check;
+//! see keyring.rs.
+//!
 //! Every non-success falls through to the next module, so the password always
 //! works. Not-applicable cases (remote session, daemon down, not enrolled)
 //! return PAM_IGNORE; a face that was looked for and not accepted returns
@@ -15,6 +19,8 @@ use std::os::unix::net::UnixStream;
 use std::ptr;
 use std::time::Duration;
 
+mod keyring;
+
 #[allow(non_camel_case_types)]
 pub type pam_handle_t = c_void;
 pub const PAM_SUCCESS: c_int = 0;
@@ -24,6 +30,7 @@ pub const PAM_USER_UNKNOWN: c_int = 10;
 pub const PAM_IGNORE: c_int = 25;
 const PAM_CONV: c_int = 5;
 const PAM_RHOST: c_int = 4;
+const PAM_AUTHTOK: c_int = 6;
 const PAM_TEXT_INFO: c_int = 4;
 const PAM_SILENT: c_int = 0x8000;
 
@@ -58,6 +65,8 @@ extern "C" {
     fn pam_get_user(pamh: *const pam_handle_t, user: *mut *const c_char, prompt: *const c_char) -> c_int;
     fn pam_get_item(pamh: *const pam_handle_t, item_type: c_int, item: *mut *const c_void) -> c_int;
     fn pam_getenv(pamh: *const pam_handle_t, name: *const c_char) -> *const c_char;
+    fn pam_set_item(pamh: *mut pam_handle_t, item_type: c_int, item: *const c_void) -> c_int;
+    fn pam_get_authtok(pamh: *mut pam_handle_t, item: c_int, authtok: *mut *const c_char, prompt: *const c_char) -> c_int;
 }
 
 /// # Safety
@@ -78,7 +87,12 @@ pub unsafe extern "C" fn pam_sm_authenticate(
 }
 
 unsafe fn authenticate(pamh: *mut pam_handle_t, flags: c_int, argc: c_int, argv: *const *const c_char) -> c_int {
-    let quiet = flags & PAM_SILENT != 0 || module_args(argc, argv).iter().any(|a| a == "quiet");
+    let args = module_args(argc, argv);
+    if args.iter().any(|a| a == "seal") {
+        return seal_password(pamh, &args);
+    }
+    let unlock_keyring = args.iter().any(|a| a == "keyring");
+    let quiet = flags & PAM_SILENT != 0 || args.iter().any(|a| a == "quiet");
     let say = |text: &str| {
         if !quiet {
             converse(pamh, &format!("FaceAuth: {text}"));
@@ -86,6 +100,7 @@ unsafe fn authenticate(pamh: *mut pam_handle_t, flags: c_int, argc: c_int, argv:
     };
 
     let Some(user) = get_user(pamh) else { return PAM_USER_UNKNOWN };
+    let user_for_keyring = user.clone();
 
     // Never use the local camera to authorise a remote session: otherwise
     // whoever sits at the machine approves sudo for an SSH user.
@@ -114,7 +129,12 @@ unsafe fn authenticate(pamh: *mut pam_handle_t, flags: c_int, argc: c_int, argv:
             }
             Ok(Response::Auth(outcome)) => {
                 return match outcome {
-                    AuthOutcome::Matched => PAM_SUCCESS,
+                    AuthOutcome::Matched => {
+                        if unlock_keyring {
+                            set_password_from_tpm(pamh, &args, &user_for_keyring);
+                        }
+                        PAM_SUCCESS
+                    }
                     AuthOutcome::NotMatched
                     | AuthOutcome::NotLive
                     | AuthOutcome::NoFace
@@ -134,6 +154,58 @@ unsafe fn authenticate(pamh: *mut pam_handle_t, flags: c_int, argc: c_int, argv:
             // nothing to say, just let the password take over.
             _ => return PAM_IGNORE,
         }
+    }
+}
+
+/// `seal` mode: after the password was accepted, seal it in the TPM for the
+/// next face login. Never affects the login: always PAM_IGNORE.
+unsafe fn seal_password(pamh: *mut pam_handle_t, args: &[String]) -> c_int {
+    let Some(user) = get_user(pamh) else { return PAM_IGNORE };
+    if is_remote_session(pamh) {
+        return PAM_IGNORE;
+    }
+    let mut tok: *const c_char = ptr::null();
+    // `prompt` is for testing with pamtester only; in a login stack the
+    // password module has already set PAM_AUTHTOK.
+    let got = if args.iter().any(|a| a == "prompt") {
+        pam_get_authtok(pamh, PAM_AUTHTOK, &mut tok, ptr::null())
+    } else {
+        pam_get_item(pamh, PAM_AUTHTOK, &mut tok as *mut *const c_char as *mut *const c_void)
+    };
+    if got != PAM_SUCCESS || tok.is_null() {
+        return PAM_IGNORE;
+    }
+    let mut secret = CStr::from_ptr(tok).to_bytes().to_vec();
+    let opts = keyring::Options::from_args(args);
+    match keyring::seal(&opts, &user, &secret) {
+        Ok(()) => log(&format!("keyring: sealed the password of {user} in the TPM (PCRs {})", opts.pcrs)),
+        Err(e) => log(&format!("keyring: not sealed for {user}: {e}")),
+    }
+    keyring::wipe(&mut secret);
+    PAM_IGNORE
+}
+
+/// After a face match: put the TPM-sealed password in PAM_AUTHTOK, so the
+/// keyring module that follows can unlock the login keyring.
+unsafe fn set_password_from_tpm(pamh: *mut pam_handle_t, args: &[String], user: &str) {
+    let opts = keyring::Options::from_args(args);
+    match keyring::unseal(&opts, user) {
+        Ok(mut secret) => {
+            if !secret.contains(&0) {
+                secret.push(0);
+                pam_set_item(pamh, PAM_AUTHTOK, secret.as_ptr() as *const c_void);
+                log(&format!("keyring: released the sealed password of {user} after a face match"));
+            }
+            keyring::wipe(&mut secret);
+        }
+        Err(e) => log(&format!("keyring: no sealed password for {user}: {e}")),
+    }
+}
+
+/// One line to the system log (authpriv). Never pass a secret.
+fn log(msg: &str) {
+    if let Ok(m) = CString::new(format!("pam_faceauth: {msg}")) {
+        unsafe { libc::syslog(libc::LOG_AUTHPRIV | libc::LOG_INFO, c"%s".as_ptr(), m.as_ptr()) };
     }
 }
 
