@@ -71,6 +71,8 @@ Each message is a `u32` big-endian length (at most 4 MiB) followed by JSON
 | `ListEnrolled` | anyone (non-root sees only themselves) | `Users(..)` |
 | `Cameras` | anyone | `Cameras(..)` |
 | `Benchmark` | anyone | `Benchmark(..)` |
+| `SetupIrEmitter` | root only | stream of `IrSetup(Started \| Progress \| Found \| NotFound \| Failed)` |
+| `Watch` | anyone (their own checks only) | `Watching`, then `AuthEvent(Scanning \| Finished(AuthOutcome))` per check, until disconnect |
 
 Any request may instead get `Denied { reason }` or `Error { message }`.
 
@@ -168,6 +170,29 @@ client                         daemon
 `Remove` → polkit (self) → delete `/var/lib/faceauth/<user>` → `Removed`. The
 GUI asks for confirmation first; the CLI asks unless `--yes`.
 
+## Face animation (GNOME Shell extension)
+
+`dist/gnome-shell/faceauth@ibrahimgulbutt.github.io`, installed system-wide
+for GNOME 45+ and enabled for the installing user.
+
+* It connects to the socket and sends `Watch`. The daemon tags every
+  `authenticate` event with the uid of the account being checked and sends
+  each watcher only events for its own uid (`SO_PEERCRED`), so a user learns
+  only when their own account is checked, and the result.
+* Watchers are capped at 4 per uid and 16 in all, so they can't use up the
+  client slots logins need. The extension reconnects with back-off.
+* `Scanning` shows the face (looking); `Finished(Matched)` smiles,
+  `Finished(NotMatched | NotLive | NoFace | BadLighting)` looks sad, any other
+  outcome hides it. A check that never reached the camera shows nothing.
+* Placement: on the lock screen, over the user picture above the password box
+  (hidden while the face is up; a fixed spot if it isn't there); otherwise a
+  card in the bottom-right corner (sudo, polkit prompts). Added with
+  `addTopChrome`, so it is above windows and the lock screen and never takes
+  input.
+* It only displays. Nothing in it can approve or block authentication.
+* Not covered: the GDM login screen before a session exists, and other
+  desktops (they keep the PAM text messages).
+
 ## GUI (GTK ≥ 4.12, libadwaita ≥ 1.4)
 
 Navigation (`AdwNavigationView`):
@@ -231,6 +256,18 @@ emitters flashing on alternate frames are handled by skipping dark frames.
 `faceauth benchmark` reports face brightness, which shows whether the emitter
 is on.
 
+`sudo faceauth ir-setup` (run by the installer when the IR camera is chosen)
+searches for the emitter switch itself: it lists the IR node's writable
+extension-unit controls (`UVC_GET_LEN`/`GET_INFO`/`GET_CUR`/`GET_MAX`), skips
+any longer than 16 bytes, and for each of the first 4 bytes tries the
+original value + 1..5 within the control's maximum. A try counts when the face
+(or picture centre) brightness reaches 55, at least 1.7× the baseline and +20,
+then drops when the control is restored and rises when it is re-applied.
+Every control is restored right after each try; a stream that drops is
+reopened; the search stops after 8 minutes. Root only, because it writes to
+the camera. On failure the installer falls back to the colour camera and
+offers to enroll again.
+
 ## Install, upgrade, uninstall
 
 * `install.sh` builds the checkout it lives in. Run via `curl | bash`, it
@@ -247,3 +284,36 @@ is on.
 * `uninstall.sh` reverts exactly those edits, and also removes stray
   `pam_faceauth.so` lines. It removes all installed files and asks before
   deleting face data and config (`--purge` deletes without asking).
+
+## Flow: keyring unlock after a face login (optional, gdm-password)
+
+A face login gives GNOME no password, so the login keyring stays locked and
+asks for it after boot. With a TPM, `pam_faceauth` can do what Windows Hello
+does (pam_faceauth/src/keyring.rs):
+
+* **seal**: after a password login, the accepted password is sealed with
+  `systemd-creds --with-key=tpm2 --tpm2-pcrs=7+8+9` into
+  `/var/lib/faceauth-keyring/<user>.cred` (root only, not readable by the
+  daemon). Only for users with face unlock set up.
+* **unseal**: after a face match, the password is unsealed and set as
+  PAM_AUTHTOK, and `pam_gnome_keyring` unlocks the keyring with it.
+
+After a kernel, GRUB or Secure Boot change, a password change, or on a USB
+boot, the TPM refuses: the keyring asks once as before, and the next password
+login seals again. Failures never change whether the login succeeds.
+
+`/etc/pam.d/gdm-password` auth section (not set up by the installer yet):
+
+```
+auth [success=1 default=ignore] pam_faceauth.so keyring
+auth [success=2 default=2] pam_permit.so
+auth optional pam_gnome_keyring.so
+auth sufficient pam_permit.so
+@include common-auth
+auth optional pam_faceauth.so seal
+auth optional pam_gnome_keyring.so
+```
+
+Do not use `default=N` on the face line: a jump counts as `ok`, so a failed
+face check would be recorded as a failure and the correct password would be
+refused too.

@@ -159,11 +159,37 @@ pub struct SecurityConfig {
     pub require_liveness: bool,
     pub max_attempts: u32,
     pub lockout_seconds: u64,
+    /// Flatness check on infrared cameras (see flatness.rs).
+    pub flatness: FlatnessMode,
+    /// Face ÷ beside-the-face brightness below this looks like a flat picture.
+    /// 0 = only log it.
+    pub flat_min_surround: f32,
+    /// Face texture energy above this looks like a screen.
+    pub flat_max_sharpness: f32,
+}
+
+/// `watch` logs what the flatness check would decide and blocks nothing;
+/// `enforce` refuses a flat face (as "looked like a photo").
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FlatnessMode {
+    Off,
+    Watch,
+    Enforce,
 }
 
 impl Default for SecurityConfig {
     fn default() -> Self {
-        Self { require_liveness: true, max_attempts: 3, lockout_seconds: 60 }
+        Self {
+            require_liveness: true,
+            max_attempts: 3,
+            lockout_seconds: 60,
+            flatness: FlatnessMode::Watch,
+            // Off: it depends on how close the wall behind the user is
+            // (a wall ~1 m behind gave 2.0, the same as a phone).
+            flat_min_surround: 0.0,
+            flat_max_sharpness: 0.22,
+        }
     }
 }
 
@@ -219,6 +245,13 @@ impl Config {
         }
         if self.security.max_attempts == 0 {
             anyhow::bail!("security.max_attempts must be at least 1");
+        }
+        let s = &self.security;
+        if !(s.flat_min_surround >= 0.0 && s.flat_min_surround <= 20.0) {
+            anyhow::bail!("security.flat_min_surround must be between 0 and 20");
+        }
+        if !(s.flat_max_sharpness > 0.0 && s.flat_max_sharpness <= 2.0) {
+            anyhow::bail!("security.flat_max_sharpness must be in (0, 2]");
         }
         if !(32..=1000).contains(&self.detection.min_face_size) {
             anyhow::bail!("detection.min_face_size must be between 32 and 1000 pixels");

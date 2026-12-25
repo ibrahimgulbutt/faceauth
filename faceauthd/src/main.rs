@@ -6,6 +6,8 @@ mod camera;
 mod config;
 mod detection;
 mod enroll;
+mod flatness;
+mod irsetup;
 mod liveness;
 mod polkit;
 mod recognition;
@@ -19,12 +21,13 @@ use camera::CameraManager;
 use config::Config;
 use detection::FaceDetector;
 use faceauth_core::{
-    encode_message, is_safe_username, AuthOutcome, EnrollEvent, EnrollFailure, EnrollMode, EnrolledUser, Request,
+    encode_message, is_safe_username, AuthEvent, AuthOutcome, EnrollEvent, IrSetupEvent, EnrollFailure, EnrollMode, EnrolledUser, Request,
     Response, UserStatus, DAEMON_USER, MAX_MESSAGE_BYTES, MAX_SAMPLES, PROTOCOL_VERSION, SOCKET_DIR, VERSION,
 };
 use log::{error, info, warn};
 use recognition::FaceEngine;
 use security::{AuditLogger, ChangeGuard, RateLimiter};
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -35,8 +38,13 @@ use storage::{SecureStorage, UserProfile};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
 
+/// `Watch` connections stay open, so they are capped separately: a few per
+/// user (one per desktop session is normal) and a small total, leaving the
+/// client slots for logins.
+const MAX_WATCHERS: usize = 16;
+const MAX_WATCHERS_PER_USER: usize = 4;
 /// A connected client is dropped after this long without sending a request.
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Concurrent connections beyond this are refused.
@@ -59,11 +67,22 @@ struct Daemon {
     /// One face pipeline at a time: parallel ONNX runs just fight for the CPU.
     auth_gate: Semaphore,
     changes: ChangeGuard,
+    /// Face-check events, tagged with the uid of the account being checked.
+    events: broadcast::Sender<(u32, AuthEvent)>,
+    watchers: Watchers,
 }
 
 impl Daemon {
     fn pipeline(&self) -> Pipeline<'_> {
         Pipeline { config: &self.config, detector: &self.detector, engine: &self.engine, infrared: self.infrared }
+    }
+
+    /// Tell the account's own watchers (its desktop session) about a face check.
+    fn emit(&self, user: &str, event: AuthEvent) {
+        if let Some(uid) = users::uid_of(user) {
+            // No receivers is the normal case without a desktop watcher.
+            let _ = self.events.send((uid, event));
+        }
     }
 
     /// The profile was made with this recognizer and this kind of camera.
@@ -78,6 +97,42 @@ impl Daemon {
         let label = self.camera.try_lock().ok()?.describe();
         *self.camera_label.lock().unwrap_or_else(|p| p.into_inner()) = label.clone();
         label
+    }
+}
+
+/// Open `Watch` connections per uid.
+#[derive(Default)]
+struct Watchers {
+    per_uid: Mutex<HashMap<u32, usize>>,
+}
+
+struct WatchSlot<'a> {
+    owner: &'a Watchers,
+    uid: u32,
+}
+
+impl Watchers {
+    fn join(&self, uid: u32) -> Option<WatchSlot<'_>> {
+        let mut map = self.per_uid.lock().unwrap_or_else(|p| p.into_inner());
+        let total: usize = map.values().sum();
+        let mine = map.get(&uid).copied().unwrap_or(0);
+        if total >= MAX_WATCHERS || mine >= MAX_WATCHERS_PER_USER {
+            return None;
+        }
+        *map.entry(uid).or_default() += 1;
+        Some(WatchSlot { owner: self, uid })
+    }
+}
+
+impl Drop for WatchSlot<'_> {
+    fn drop(&mut self) {
+        let mut map = self.owner.per_uid.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = map.get_mut(&self.uid) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.uid);
+            }
+        }
     }
 }
 
@@ -126,6 +181,8 @@ fn main() -> Result<()> {
         storage,
         auth_gate: Semaphore::new(1),
         changes: ChangeGuard::default(),
+        events: broadcast::channel(16).0,
+        watchers: Watchers::default(),
     });
 
     tokio::runtime::Builder::new_multi_thread()
@@ -218,6 +275,83 @@ async fn handle_client(stream: UnixStream, peer: Peer, d: Arc<Daemon>) -> Result
                 send(&mut wr, &Response::Cameras(devices)).await?
             }
             Request::Benchmark => send(&mut wr, &benchmark(&d).await).await?,
+            Request::Watch => return watch(&d, peer, &mut rd, &mut wr).await,
+            Request::SetupIrEmitter => ir_setup(&d, peer, &mut rd, &mut wr).await?,
+        }
+    }
+}
+
+/// Find the command that switches on the IR camera's light. Root only: it
+/// writes vendor settings to the camera (each is put back right after it's
+/// tried). Face checks wait meanwhile.
+async fn ir_setup(d: &Arc<Daemon>, peer: Peer, rd: &mut OwnedReadHalf, wr: &mut OwnedWriteHalf) -> Result<()> {
+    // Development: a daemon running as an ordinary user may let that same
+    // user run it (it can only reach cameras that user can reach anyway).
+    let dev = polkit::dev_skip_enabled() && peer.uid == users::effective_uid();
+    if peer.uid != 0 && !dev {
+        AuditLogger::denied("ir-setup", None, peer.uid, "only root may change camera settings");
+        return send(wr, &Response::Denied { reason: "only root can change camera settings (sudo faceauth ir-setup)".into() }).await;
+    }
+    let failed = |message: &str| Response::IrSetup(IrSetupEvent::Failed { message: message.into() });
+    let Ok(Ok(_permit)) = tokio::time::timeout(AUTH_QUEUE_WAIT, d.auth_gate.acquire()).await else {
+        return send(wr, &failed("face unlock is busy; try again")).await;
+    };
+    AuditLogger::event("IR_SETUP_START", "-", peer.uid, "");
+
+    let (tx, mut rx) = mpsc::channel::<Response>(8);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let (d, cancel) = (d.clone(), cancel.clone());
+        tokio::task::spawn_blocking(move || {
+            let Some(_camera) = camera::lock_camera(&d.camera, CAMERA_WAIT) else {
+                return Ok(IrSetupEvent::Failed { message: "the camera is in use".into() });
+            };
+            irsetup::search(&d.detector, &tx, &cancel)
+        })
+    };
+    loop {
+        tokio::select! {
+            msg = rx.recv() => match msg {
+                Some(m) => if send(wr, &m).await.is_err() { cancel.store(true, Ordering::Relaxed); break; },
+                None => break,
+            },
+            _ = client_gone(rd) => { cancel.store(true, Ordering::Relaxed); break; }
+        }
+    }
+    drop(rx);
+    let result = match worker.await? {
+        Ok(event) => event,
+        Err(e) => {
+            error!("IR setup: {e:#}");
+            IrSetupEvent::Failed { message: format!("{e:#}") }
+        }
+    };
+    let summary = match &result {
+        IrSetupEvent::Found { controls, before, after } => format!("found={controls:?} before={before:.0} after={after:.0}"),
+        other => format!("{other:?}"),
+    };
+    AuditLogger::event("IR_SETUP_DONE", "-", peer.uid, &summary);
+    send(wr, &Response::IrSetup(result)).await
+}
+
+/// Stream the caller's own face-check events until they disconnect. A user
+/// only ever learns when their own account is being checked, and the result.
+async fn watch(d: &Arc<Daemon>, peer: Peer, rd: &mut OwnedReadHalf, wr: &mut OwnedWriteHalf) -> Result<()> {
+    let Some(_slot) = d.watchers.join(peer.uid) else {
+        return send(wr, &Response::Denied { reason: "too many watchers".into() }).await;
+    };
+    let mut events = d.events.subscribe();
+    send(wr, &Response::Watching).await?;
+    let mut probe = [0u8; 1];
+    loop {
+        tokio::select! {
+            event = events.recv() => match event {
+                Ok((uid, event)) if uid == peer.uid => send(wr, &Response::AuthEvent(event)).await?,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+            },
+            // Watchers send nothing after `Watch`: EOF (or anything else) ends it.
+            _ = rd.read(&mut probe) => return Ok(()),
         }
     }
 }
@@ -323,7 +457,11 @@ async fn authenticate(d: &Arc<Daemon>, peer: Peer, user: String, wr: &mut OwnedW
         AuditLogger::denied("authenticate", Some(&user), peer.uid, "caller is neither root nor the user");
         return send(wr, &Response::Denied { reason: "you can only authenticate yourself".into() }).await;
     }
-    let outcome = |o: AuthOutcome| Response::Auth(o);
+    // Every outcome is also told to the account's desktop watchers.
+    let outcome = |o: AuthOutcome| {
+        d.emit(&user, AuthEvent::Finished(o));
+        Response::Auth(o)
+    };
 
     // Cheap checks first: none of these touch the camera.
     let profile = match d.storage.load_user(&user) {
@@ -367,6 +505,7 @@ async fn authenticate(d: &Arc<Daemon>, peer: Peer, user: String, wr: &mut OwnedW
         })
     };
     if ready_rx.await.is_ok() {
+        d.emit(&user, AuthEvent::Scanning);
         // Tell PAM to show "look at the camera" now that capture is starting.
         if send(wr, &Response::Scanning).await.is_err() {
             // PAM gave up; still finish so the camera closes cleanly.
@@ -586,5 +725,25 @@ fn log_system_facts() {
     info!("{cores} CPU cores, {} MB RAM available", mem_mb.map_or("?".into(), |m| m.to_string()));
     if mem_mb.is_some_and(|m| m < 500) {
         warn!("Low memory; face processing may be slow");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchers_are_capped_per_user_and_in_total() {
+        let w = Watchers::default();
+        let mine: Vec<_> = (0..MAX_WATCHERS_PER_USER).map(|_| w.join(1000).expect("within the per-user cap")).collect();
+        assert!(w.join(1000).is_none(), "per-user cap");
+        drop(mine);
+        assert!(w.join(1000).is_some(), "slots are freed when a watcher leaves");
+
+        let w = Watchers::default();
+        let all: Vec<_> = (0..MAX_WATCHERS as u32).map(|i| w.join(i).expect("within the total cap")).collect();
+        assert!(w.join(99_999).is_none(), "total cap");
+        drop(all);
+        assert!(w.per_uid.lock().unwrap().is_empty());
     }
 }

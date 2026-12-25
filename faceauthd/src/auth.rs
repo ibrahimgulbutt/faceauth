@@ -2,13 +2,14 @@
 //! the caller to hold the camera lock.
 
 use crate::camera::{mean_brightness, CameraManager};
-use crate::config::Config;
+use crate::config::{Config, FlatnessMode};
 use crate::detection::{self, FaceDetector};
+use crate::flatness;
 use crate::liveness;
 use crate::recognition::{best_similarity, FaceEngine};
 use faceauth_core::{AuthOutcome, BenchmarkReport};
 use image::RgbImage;
-use log::{error, info};
+use log::{error, info, warn};
 use std::time::Instant;
 
 pub struct Pipeline<'a> {
@@ -47,19 +48,24 @@ pub fn verify(camera: &CameraManager, p: &Pipeline, enrolled: &[Vec<f32>]) -> Ve
 
     // Use frame 0's landmarks; if the sensor had not settled yet (common right
     // after resume), give the last frame a chance.
-    let mut kpts = detection::primary(&faces_first).map(|f| f.kpts);
+    let mut found = detection::primary(&faces_first).cloned().map(|f| (0, f));
     // Frame 0 was already recognised during capture, with these landmarks.
-    let mut first_embedding = if kpts.is_some() { first_embedding } else { None };
-    if kpts.is_none() && frames.len() > 1 {
+    let mut first_embedding = if found.is_some() { first_embedding } else { None };
+    if found.is_none() && frames.len() > 1 {
         if let Ok(faces_last) = p.detector.detect(frames.last().expect("non-empty")) {
-            kpts = detection::primary(&faces_last).map(|f| f.kpts);
+            found = detection::primary(&faces_last).cloned().map(|f| (frames.len() - 1, f));
         }
     }
-    let Some(kpts) = kpts else {
+    let Some((face_frame, face)) = found else {
         let brightness = mean_brightness(&frames[0]);
         info!("No face found (frame brightness {brightness:.0})");
         return Verdict::of(if !(20.0..=235.0).contains(&brightness) { AuthOutcome::BadLighting } else { AuthOutcome::NoFace });
     };
+
+    let kpts = face.kpts;
+    if flat_face(p, &frames[face_frame], &face) {
+        return Verdict::of(AuthOutcome::NotLive);
+    }
 
     if p.config.security.require_liveness && !liveness::check_liveness(&frames) {
         return Verdict::of(AuthOutcome::NotLive);
@@ -99,6 +105,40 @@ pub fn verify(camera: &CameraManager, p: &Pipeline, enrolled: &[Vec<f32>]) -> Ve
         outcome: if votes >= required { AuthOutcome::Matched } else { AuthOutcome::NotMatched },
         best_score: best,
     }
+}
+
+/// Run the flatness check (infrared cameras only) and log what it found.
+/// True only when it is enforced and the face looks like a flat picture.
+fn flat_face(p: &Pipeline, frame: &RgbImage, face: &detection::Face) -> bool {
+    let sec = &p.config.security;
+    if sec.flatness == FlatnessMode::Off || !p.infrared {
+        return false;
+    }
+    let limits = flatness::Limits {
+        min_surround: sec.flat_min_surround,
+        max_sharpness: sec.flat_max_sharpness,
+        min_face_px: p.config.detection.min_face_size as f32,
+    };
+    let enforce = sec.flatness == FlatnessMode::Enforce;
+    let Some(f) = flatness::measure(frame, face, &limits) else {
+        info!(target: "audit", "FLATNESS verdict=unmeasured mode={:?} (face at the frame edge)", sec.flatness);
+        return false;
+    };
+    let line = format!(
+        "FLATNESS verdict={} surround={:.2} sharpness={:.3} face_px={:.0} mode={:?}{}",
+        if f.is_flat() { "flat" } else { "real" },
+        f.surround,
+        f.sharpness,
+        f.face_px,
+        sec.flatness,
+        f.reason.map(|r| format!(" reason={r:?}")).unwrap_or_default()
+    );
+    if f.is_flat() {
+        warn!(target: "audit", "{line}");
+    } else {
+        info!(target: "audit", "{line}");
+    }
+    enforce && f.is_flat()
 }
 
 /// Time each stage of the pipeline without comparing against anyone.
